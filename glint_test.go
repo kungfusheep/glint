@@ -5202,3 +5202,187 @@ func TestWireTypeConversionAndMapping(t *testing.T) {
 	})
 
 }
+
+func TestAppendVarintWidebMatchesAppendVarintb(t *testing.T) {
+	values := []uint64{0, 1, 0x7f, 0x80, 0x3fff, 0x4000, math.MaxUint64,
+		math.Float64bits(3.1415), math.Float64bits(-0.5), uint64(math.Float32bits(2.71))}
+	for s := 0; s < 64; s++ {
+		p := uint64(1) << s
+		values = append(values, p-1, p, p+1)
+	}
+	r := rand.New(rand.NewSource(1))
+	for i := 0; i < 10000; i++ {
+		values = append(values, r.Uint64()>>r.Intn(64))
+	}
+
+	// prefixes with no spare capacity, a little, and plenty, so the grow and the in-place paths both run
+	for _, prefix := range [][]byte{nil, make([]byte, 3), make([]byte, 3, 9), make([]byte, 5, 64)} {
+		want := append([]byte(nil), prefix...)
+		got := prefix
+		for _, v := range values {
+			want = appendVarintb(want, v)
+			got = appendVarintWideb(got, v)
+			if !bytes.Equal(want, got) {
+				t.Fatalf("value %#x: appendVarintWideb wrote % x, appendVarintb wrote % x", v, got[len(got)-10:], want[len(want)-10:])
+			}
+		}
+	}
+}
+
+type varintRunDoc struct {
+	A   int     `glint:"a"`
+	B   int16   `glint:"b"`
+	C   int32   `glint:"c"`
+	D   int64   `glint:"d"`
+	E   uint    `glint:"e"`
+	F   uint16  `glint:"f"`
+	G   uint32  `glint:"g"`
+	H   uint64  `glint:"h"`
+	F32 float32 `glint:"f32"`
+	F64 float64 `glint:"f64"`
+	Bo  bool    `glint:"bo"`
+	I8  int8    `glint:"i8"`
+	U8  uint8   `glint:"u8"`
+	S   string  `glint:"s"` // ends the first run of fixed-size fields
+	J   int64   `glint:"j"`
+	K   uint64  `glint:"k"`
+
+	Ints   []int    `glint:"ints"`
+	Ints16 []int16  `glint:"ints16"`
+	Ints32 []int32  `glint:"ints32"`
+	Ints64 []int64  `glint:"ints64"`
+	Uints  []uint   `glint:"uints"`
+	U16    []uint16 `glint:"u16"`
+	U32    []uint32 `glint:"u32"`
+	U64    []uint64 `glint:"u64"`
+
+	DInts   []int    `glint:"dints,delta"`
+	DInts16 []int16  `glint:"dints16,delta"`
+	DInts32 []int32  `glint:"dints32,delta"`
+	DInts64 []int64  `glint:"dints64,delta"`
+	DUints  []uint   `glint:"duints,delta"`
+	DU16    []uint16 `glint:"du16,delta"`
+	DU32    []uint32 `glint:"du32,delta"`
+	DU64    []uint64 `glint:"du64,delta"`
+}
+
+// the integer slice encoders write varints without checking capacity, relying on reserving room first. the buffer here is the front of a larger array with sentinels after its capacity, so a write
+// that skips the reserve lands on them instead of past the end of the buffer's backing array
+func TestVarintWritesStayWithinCapacity(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	enc := NewEncoder[varintRunDoc]()
+	dec := NewDecoder[varintRunDoc]()
+
+	// zigzag encoded values (signed fields, and every delta) stay within ±2^61: the decoder's zigzag
+	// decode is wrong beyond ±2^62. the 10 byte varints come from uint64 and int64, which aren't zigzagged
+	for _, n := range []int{0, 1, 2, 255, 256, 257, 300, 511, 512, 513} {
+		v := varintRunDoc{A: -1 << 61, B: math.MinInt16, C: math.MaxInt32, D: math.MinInt64, E: math.MaxUint64, F: math.MaxUint16,
+			G: math.MaxUint32, H: math.MaxUint64, F32: -1.5, F64: math.MaxFloat64, Bo: true, I8: -1, U8: 255, S: "s", J: math.MinInt64, K: math.MaxUint64,
+			Ints: []int{}, Ints16: []int16{}, Ints32: []int32{}, Ints64: []int64{}, Uints: []uint{}, U16: []uint16{}, U32: []uint32{}, U64: []uint64{},
+			DInts: []int{}, DInts16: []int16{}, DInts32: []int32{}, DInts64: []int64{}, DUints: []uint{}, DU16: []uint16{}, DU32: []uint32{}, DU64: []uint64{}}
+		for i := 0; i < n; i++ {
+			x := r.Uint64() >> (r.Intn(61) + 3) // below 2^61
+			signed := int64(x) - 1<<60
+			u, i64 := x, signed
+			if i%7 == 0 {
+				u, i64 = math.MaxUint64, math.MinInt64 // the longest varints
+			}
+			v.Ints, v.DInts = append(v.Ints, int(signed)), append(v.DInts, int(signed))
+			v.Ints16, v.DInts16 = append(v.Ints16, int16(signed)), append(v.DInts16, int16(signed))
+			v.Ints32, v.DInts32 = append(v.Ints32, int32(signed)), append(v.DInts32, int32(signed))
+			v.Ints64, v.DInts64 = append(v.Ints64, i64), append(v.DInts64, signed)
+			v.Uints, v.DUints = append(v.Uints, uint(u)), append(v.DUints, uint(x))
+			v.U16, v.DU16 = append(v.U16, uint16(u)), append(v.DU16, uint16(x))
+			v.U32, v.DU32 = append(v.U32, uint32(u)), append(v.DU32, uint32(x))
+			v.U64, v.DU64 = append(v.U64, u), append(v.DU64, x)
+		}
+
+		for spare := 0; spare < 6000; spare += 3 {
+			const guard = 64
+			backing := make([]byte, spare+guard)
+			for i := spare; i < len(backing); i++ {
+				backing[i] = 0xa5
+			}
+			buf := &Buffer{Bytes: backing[:0:spare]}
+			enc.Marshal(&v, buf)
+
+			for i := spare; i < len(backing); i++ {
+				if backing[i] != 0xa5 {
+					t.Fatalf("%d elements, %d spare bytes: wrote past the buffer's capacity at +%d", n, spare, i-spare)
+				}
+			}
+
+			var got varintRunDoc
+			if err := dec.Unmarshal(buf.Bytes, &got); err != nil {
+				t.Fatalf("%d elements, %d spare bytes: %v", n, spare, err)
+			}
+			if !reflect.DeepEqual(v, got) {
+				t.Fatalf("%d elements, %d spare bytes: decoded value differs", n, spare)
+			}
+		}
+	}
+}
+
+func TestAppendTimebMatchesMarshalBinary(t *testing.T) {
+	odd := time.FixedZone("odd", 5*3600+30*60+15) // a seconds offset needs version 2 of the encoding
+	times := []time.Time{
+		{},
+		time.Now(), // carries a monotonic reading
+		time.Now().UTC(),
+		time.Now().In(odd),
+		time.Date(2024, 3, 1, 12, 0, 0, 123456789, time.UTC),
+		time.Date(2024, 3, 1, 12, 0, 0, 123456789, time.Local),
+		time.Date(2024, 3, 1, 12, 0, 0, 0, time.FixedZone("west", -8*3600)),
+		time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(-500, 6, 1, 0, 0, 0, 1, time.UTC),
+		time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC),
+		time.Unix(1<<40, 0).UTC(),
+		time.Unix(-1<<40, 999).UTC(),
+	}
+	for _, tm := range times {
+		want, err := tm.MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append([]byte{byte(len(want))}, want...)
+		got := appendTimeb([]byte{0xaa}, tm)
+		if !bytes.Equal(got[1:], want) || got[0] != 0xaa {
+			t.Errorf("%v: got %x, want %x", tm, got[1:], want)
+		}
+	}
+}
+
+type shortStringDoc struct {
+	S string `glint:"s"`
+	U uint8  `glint:"u"`
+}
+
+func TestShortStringCopyStaysWithinCapacity(t *testing.T) {
+	// Marshal copies short strings itself as overlapping word copies; check every length either side of
+	// the cutoff, unaligned sources, and every amount of spare capacity, for exact bytes and no writes past cap
+	enc := NewEncoder[shortStringDoc]()
+	schema := enc.impl.schema.Bytes
+	src := strings.Repeat("0123456789abcdefghijklmnopqrstuvwxyz", 2)
+	for n := 0; n <= 40; n++ {
+		for off := 0; off < 8; off++ {
+			s := src[off : off+n]
+			want := append(append(append([]byte{}, schema...), byte(n)), s...)
+			want = append(want, 7)
+			for spare := 0; spare <= 40; spare++ {
+				backing := bytes.Repeat([]byte{0xa5}, len(schema)+spare+64)
+				buf := &Buffer{Bytes: backing[:0 : len(schema)+spare]}
+				enc.Marshal(&shortStringDoc{S: s, U: 7}, buf)
+				if !bytes.Equal(buf.Bytes, want) {
+					t.Fatalf("n=%d off=%d spare=%d: got %x, want %x", n, off, spare, buf.Bytes, want)
+				}
+				if &buf.Bytes[0] == &backing[0] {
+					for i := len(want); i < len(backing); i++ {
+						if backing[i] != 0xa5 {
+							t.Fatalf("n=%d off=%d spare=%d: wrote past the end at %d", n, off, spare, i)
+						}
+					}
+				}
+			}
+		}
+	}
+}

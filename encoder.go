@@ -68,7 +68,6 @@ type encodeInstruction struct {
 	offset uintptr                       // field offset for fast path operations
 	fun    func(unsafe.Pointer, *Buffer) // fallback encoder when fast paths don't apply
 	tag    string                        // struct field name from tag
-	subenc *encoderImpl                  // encoder for nested struct types
 }
 
 // Schema extracts the raw schema data, stripping version and hash prefixes
@@ -355,11 +354,14 @@ func (e *encoderImpl) buildStruct(t reflect.Type, usingTagName string) {
 			wire = 0 // we don't want to use fast paths in marshal for stringer or encoder
 		}
 
-		var encd *encoderImpl
-
-		switch ee := enc.(type) {
-		case *encoderImpl:
-			encd = ee
+		// a nested struct writes nothing of its own around its fields (its schema was moved into ours
+		// above), so its instructions are spliced into ours rather than calling its Marshal for every value
+		if se, ok := enc.(*encoderImpl); ok && wire == WireStruct {
+			for _, in := range se.instructions {
+				in.offset += f.Offset
+				e.instructions = append(e.instructions, in)
+			}
+			continue
 		}
 
 		e.instructions = append(e.instructions, encodeInstruction{
@@ -367,7 +369,6 @@ func (e *encoderImpl) buildStruct(t reflect.Type, usingTagName string) {
 			offset: f.Offset,
 			tag:    tag,
 			fun:    fun,
-			subenc: encd,
 		})
 	}
 
@@ -383,56 +384,85 @@ func (e *encoderImpl) Marshal(v any, b *Buffer) {
 
 	p := (*iface)(unsafe.Pointer(&v)).Data
 
+	// write to a local copy of the slice header so it isn't stored to and loaded back from b on every field;
+	// it's handed back to b around the calls that write through b themselves
+	bs := b.Bytes
+
 	if !b.TrustedSchema {
-		b.Bytes = append(b.Bytes, e.schema.Bytes...)
-	} else if len(b.Bytes) == 0 {
+		bs = append(bs, e.schema.Bytes...)
+	} else if len(bs) == 0 {
 		// For recursive Marshal calls (nested structs), only the top level
 		// gets the minimal header - not the nested ones.
 
 		// Trusted schema mode needs only the hash for validation
-		b.Bytes = append(b.Bytes, e.header.Bytes...)
+		bs = append(bs, e.header.Bytes...)
 	}
 
 	for i := 0; i < len(e.instructions); i++ {
 		switch e.instructions[i].wire {
 		// inlinable fast paths - const cases required for jump table optimization
 		case WireBool:
-			b.AppendBool(*(*bool)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = appendBoolb(bs, *(*bool)(unsafe.Add(p, e.instructions[i].offset)))
 		case WireInt:
-			b.AppendInt(*(*int)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = appendVarintZigzagb(bs, int64(*(*int)(unsafe.Add(p, e.instructions[i].offset))))
 		case WireInt8:
-			b.AppendInt8(*(*int8)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = append(bs, byte(*(*int8)(unsafe.Add(p, e.instructions[i].offset))))
 		case WireInt16:
-			b.AppendInt16(*(*int16)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = appendVarintZigzagb(bs, int64(*(*int16)(unsafe.Add(p, e.instructions[i].offset))))
 		case WireInt32:
-			b.AppendInt32(*(*int32)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = appendVarintZigzagb(bs, int64(*(*int32)(unsafe.Add(p, e.instructions[i].offset))))
 		case WireInt64:
-			b.AppendInt64(*(*int64)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = appendVarintb(bs, uint64(*(*int64)(unsafe.Add(p, e.instructions[i].offset))))
 		case WireUint:
-			b.AppendUint(*(*uint)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = appendVarintb(bs, uint64(*(*uint)(unsafe.Add(p, e.instructions[i].offset))))
 		case WireUint8:
-			b.AppendUint8(*(*uint8)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = append(bs, *(*uint8)(unsafe.Add(p, e.instructions[i].offset)))
 		case WireUint16:
-			b.AppendUint16(*(*uint16)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = appendVarintb(bs, uint64(*(*uint16)(unsafe.Add(p, e.instructions[i].offset))))
 		case WireUint32:
-			b.AppendUint32(*(*uint32)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = appendVarintb(bs, uint64(*(*uint32)(unsafe.Add(p, e.instructions[i].offset))))
 		case WireUint64:
-			b.AppendUint64(*(*uint64)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = appendVarintb(bs, *(*uint64)(unsafe.Add(p, e.instructions[i].offset)))
 		case WireFloat32:
-			b.AppendFloat32(*(*float32)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = appendVarintWideb(bs, uint64(*(*uint32)(unsafe.Add(p, e.instructions[i].offset))))
 		case WireFloat64:
-			b.AppendFloat64(*(*float64)(unsafe.Add(p, e.instructions[i].offset)))
+			bs = appendVarintWideb(bs, *(*uint64)(unsafe.Add(p, e.instructions[i].offset)))
 		case WireString:
-			b.AppendString(*(*string)(unsafe.Add(p, e.instructions[i].offset)))
+			s := *(*string)(unsafe.Add(p, e.instructions[i].offset))
+			n, l := len(s), len(bs)
+			if !unalignedWords || n > 16 || cap(bs)-l < 17 {
+				bs = appendStringb(bs, s)
+				break
+			}
+			// short strings are copied here as overlapping word copies, because the call to memmove and
+			// saving registers around it costs more than copying a few bytes
+			d := unsafe.Add(unsafe.Pointer(unsafe.SliceData(bs)), l)
+			q := unsafe.Pointer(unsafe.StringData(s))
+			*(*byte)(d) = byte(n)
+			d = unsafe.Add(d, 1)
+			switch {
+			case n >= 8:
+				copy8(d, q)
+				copy8(unsafe.Add(d, n-8), unsafe.Add(q, n-8))
+			case n >= 4:
+				copy4(d, q)
+				copy4(unsafe.Add(d, n-4), unsafe.Add(q, n-4))
+			case n >= 2:
+				copy2(d, q)
+				copy2(unsafe.Add(d, n-2), unsafe.Add(q, n-2))
+			case n == 1:
+				*(*byte)(d) = *(*byte)(q)
+			}
+			bs = bs[:l+1+n]
 		case WireBytes:
-			b.AppendBytes((*(*[]byte)(unsafe.Add(p, e.instructions[i].offset))))
+			bs = appendBytesb(bs, *(*[]byte)(unsafe.Add(p, e.instructions[i].offset)))
 		case WireTime:
-			b.AppendTime(*(*time.Time)(unsafe.Add(p, e.instructions[i].offset)))
-		case WireStruct:
-			e.instructions[i].subenc.Marshal(unsafe.Add(p, e.instructions[i].offset), b)
+			bs = appendTimeb(bs, *(*time.Time)(unsafe.Add(p, e.instructions[i].offset)))
 		default:
+			b.Bytes = bs
 			e.instructions[i].fun(unsafe.Add(p, e.instructions[i].offset), b)
+			bs = b.Bytes
 		}
 	}
-
+	b.Bytes = bs
 }

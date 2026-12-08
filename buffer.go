@@ -2,7 +2,9 @@ package glint
 
 import (
 	"encoding/binary"
+	"math/bits"
 	"net/http"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -95,14 +97,12 @@ func (b *Buffer) ReturnToPool() {
 
 // AppendString encodes a string with length prefix into the buffer.
 func (b *Buffer) AppendString(value string) {
-	appendVarint(b, uint64(len(value)))
-	b.Bytes = append(b.Bytes, value...)
+	b.Bytes = appendStringb(b.Bytes, value)
 }
 
 // AppendBytes encodes a byte slice with length prefix into the buffer.
 func (b *Buffer) AppendBytes(value []byte) {
-	appendVarint(b, uint64(len(value)))
-	b.Bytes = append(b.Bytes, value...)
+	b.Bytes = appendBytesb(b.Bytes, value)
 }
 
 // AppendUint8 adds a single byte to the buffer.
@@ -146,7 +146,7 @@ func appendVarintb(b []byte, value uint64) []byte {
 }
 
 func appendVarintZigzag(b *Buffer, value int64) {
-	appendVarint(b, uint64((value>>63)^(value<<1)))
+	b.Bytes = appendVarintZigzagb(b.Bytes, value)
 }
 
 // AppendInt8 adds a signed byte to the buffer.
@@ -177,29 +177,131 @@ func (b *Buffer) AppendInt(value int) {
 
 // AppendFloat32 encodes a float32 by converting to uint32 bits
 func (b *Buffer) AppendFloat32(value float32) {
-	appendVarint(b, uint64(*(*uint32)(unsafe.Pointer(&value))))
+	b.Bytes = appendVarintWideb(b.Bytes, uint64(*(*uint32)(unsafe.Pointer(&value))))
 }
 
 // AppendFloat64 encodes a float64 by converting to uint64 bits
 func (b *Buffer) AppendFloat64(value float64) {
-	appendVarint(b, *(*uint64)(unsafe.Pointer(&value)))
+	b.Bytes = appendVarintWideb(b.Bytes, *(*uint64)(unsafe.Pointer(&value)))
 }
 
 // AppendTime encodes a time value using Go's binary marshaling
 func (b *Buffer) AppendTime(t time.Time) {
-	buf, err := t.MarshalBinary()
-	if err != nil {
-		return
-	}
-
-	b.AppendBytes(buf)
+	b.Bytes = appendTimeb(b.Bytes, t)
 }
 
 // AppendBool encodes a boolean as a single byte: 1 for true, 0 for false.
 func (b *Buffer) AppendBool(value bool) {
-	if value {
-		b.Bytes = append(b.Bytes, 1)
-	} else {
-		b.Bytes = append(b.Bytes, 0)
-	}
+	b.Bytes = appendBoolb(b.Bytes, value)
 }
+
+// the b-suffixed appenders take and return the slice itself rather than a *Buffer, so a caller can keep
+// the slice header in a local across many writes instead of storing it to and loading it back from the
+// Buffer on every one
+
+func appendVarintZigzagb(b []byte, value int64) []byte {
+	return appendVarintb(b, uint64((value>>63)^(value<<1)))
+}
+
+func appendStringb(b []byte, value string) []byte {
+	b = appendVarintb(b, uint64(len(value)))
+	return append(b, value...)
+}
+
+func appendBytesb(b []byte, value []byte) []byte {
+	b = appendVarintb(b, uint64(len(value)))
+	return append(b, value...)
+}
+
+func appendBoolb(b []byte, value bool) []byte {
+	if value {
+		return append(b, 1)
+	}
+	return append(b, 0)
+}
+
+// appendTimeb appends the time straight after a length placeholder and patches the length in afterwards,
+// rather than marshalling to a temporary slice and copying it. the encoding is 15 or 16 bytes, so its
+// length is always a single varint byte
+func appendTimeb(b []byte, t time.Time) []byte {
+	if t.Location() == time.UTC {
+		// the same bytes time.AppendBinary writes for utc: version 1, seconds since year 1, nanoseconds, then
+		// a zone offset of -1
+		b = append(b, 15, 1)
+		b = binary.BigEndian.AppendUint64(b, uint64(t.Unix()+62135596800))
+		b = binary.BigEndian.AppendUint32(b, uint32(t.Nanosecond()))
+		return append(b, 0xff, 0xff)
+	}
+	n := len(b)
+	out, err := t.AppendBinary(append(b, 0))
+	if err != nil {
+		return b
+	}
+	out[n] = byte(len(out) - n - 1)
+	return out
+}
+
+// appendVarintWideb writes the same bytes as appendVarintb, but without a branch and a capacity check per
+// byte, which makes it about twice as fast for values that take many bytes. a float's bits put the
+// exponent at the top, so floats almost always take 5 (float32) or 9-10 (float64) bytes. it doesn't
+// inline, so it's slower than appendVarintb for the one and two byte values most ints and lengths are
+func appendVarintWideb(b []byte, v uint64) []byte {
+	if cap(b)-len(b) < 10 {
+		b = append(b, make([]byte, 10)...)[:len(b)]
+	}
+	n := len(b)
+	l := (bits.Len64(v|1) + 6) / 7 // bytes needed, 7 bits each
+	b = b[:n+10]
+
+	// spread the low 56 bits into 8 bytes of 7 bits, then set the continuation bit on all but the last
+	x := v&0x7f | (v&(0x7f<<7))<<1 | (v&(0x7f<<14))<<2 | (v&(0x7f<<21))<<3 |
+		(v&(0x7f<<28))<<4 | (v&(0x7f<<35))<<5 | (v&(0x7f<<42))<<6 | (v&(0x7f<<49))<<7
+	if l <= 8 {
+		x |= 0x8080808080808080 & (uint64(1)<<(8*(l-1)) - 1)
+		binary.LittleEndian.PutUint64(b[n:], x)
+		return b[:n+l]
+	}
+	binary.LittleEndian.PutUint64(b[n:], x|0x8080808080808080)
+	b[n+8] = byte(v>>56) & 0x7f
+	if l == 10 {
+		b[n+8] |= 0x80
+		b[n+9] = byte(v >> 63)
+	}
+	return b[:n+l]
+}
+
+// putVarintb writes the same bytes as appendVarintb, but stores straight into b's spare capacity with no
+// capacity or bounds check per byte, which makes it 25-50% faster. the caller must have made sure there
+// are at least 10 spare bytes of capacity (see reserveb): nothing here checks, so without them it writes
+// past the end of b's backing array
+func putVarintb(b []byte, value uint64) []byte {
+	n := len(b)
+	p := unsafe.Pointer(unsafe.SliceData(b))
+	for value >= 0b10000000 {
+		*(*byte)(unsafe.Add(p, n)) = byte(value) | 0b10000000
+		value >>= 7
+		n++
+	}
+	*(*byte)(unsafe.Add(p, n)) = byte(value)
+	return b[:n+1]
+}
+
+// putVarintZigzagb is putVarintb for a signed value, zigzag encoded like appendVarintZigzagb
+func putVarintZigzagb(b []byte, value int64) []byte {
+	return putVarintb(b, uint64((value>>63)^(value<<1)))
+}
+
+// reserveb returns b with at least n bytes of spare capacity
+//
+//go:noinline
+func reserveb(b []byte, n int) []byte {
+	return append(b, make([]byte, n)...)[:len(b)]
+}
+
+// unalignedWords reports whether words can be loaded and stored at any address, which the short string
+// copy in Marshal relies on. it's a constant, so the copy compiles away everywhere else
+const unalignedWords = runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64"
+
+func copy8(d, s unsafe.Pointer) { *(*uint64)(d) = *(*uint64)(s) }
+func copy4(d, s unsafe.Pointer) { *(*uint32)(d) = *(*uint32)(s) }
+func copy2(d, s unsafe.Pointer) { *(*uint16)(d) = *(*uint16)(s) }

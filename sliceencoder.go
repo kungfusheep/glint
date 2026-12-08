@@ -2,6 +2,7 @@ package glint
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"time"
 	"unsafe"
@@ -74,12 +75,14 @@ func newSliceEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Bu
 	case reflect.String:
 		s.wire = WireSliceFlag | WireString
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 
 			for i := uintptr(0); i < uintptr(sl.Len); i++ {
-				b.AppendString(*(*string)(unsafe.Add(sl.Data, (i * eoffset))))
+				bs = appendStringb(bs, *(*string)(unsafe.Add(sl.Data, (i * eoffset))))
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Int:
@@ -90,38 +93,63 @@ func newSliceEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Bu
 			s.wire |= WireDeltaFlag
 		}
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			if sl.Len == 0 {
+				b.Bytes = bs
 				return
 			}
 
 			if s.wire&WireDeltaFlag != 0 {
 				// Delta encoding: first value + zigzag deltas
 				prev := *(*int)(sl.Data)
-				b.AppendInt(prev)
-				for i := uintptr(1); i < uintptr(sl.Len); i++ {
-					curr := *(*int)(unsafe.Add(sl.Data, (i * eoffset)))
-					delta := int64(curr) - int64(prev)
-					appendVarintZigzag(b, delta)
-					prev = curr
+				bs = appendVarintZigzagb(bs, int64(prev))
+				for i := uintptr(1); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						curr := *(*int)(unsafe.Add(sl.Data, (i * eoffset)))
+						delta := int64(curr) - int64(prev)
+						bs = putVarintZigzagb(bs, delta)
+						prev = curr
+					}
 				}
 			} else {
 				// Standard encoding
-				for i := uintptr(0); i < uintptr(sl.Len); i++ {
-					b.AppendInt(*(*int)(unsafe.Add(sl.Data, (i * eoffset))))
+				for i := uintptr(0); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						bs = putVarintZigzagb(bs, int64(*(*int)(unsafe.Add(sl.Data, (i * eoffset)))))
+					}
 				}
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Int8:
 		s.wire = WireSliceFlag | WireInt8
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			for i := uintptr(0); i < uintptr(sl.Len); i++ {
-				b.AppendInt8(*(*int8)(unsafe.Add(sl.Data, (i * eoffset))))
+				bs = append(bs, byte(*(*int8)(unsafe.Add(sl.Data, (i * eoffset)))))
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Int16:
@@ -130,28 +158,51 @@ func newSliceEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Bu
 			s.wire |= WireDeltaFlag
 		}
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			if sl.Len == 0 {
+				b.Bytes = bs
 				return
 			}
 
 			if s.wire&WireDeltaFlag != 0 {
 				// Delta encoding: first value + zigzag deltas
 				prev := *(*int16)(sl.Data)
-				b.AppendInt16(prev)
-				for i := uintptr(1); i < uintptr(sl.Len); i++ {
-					curr := *(*int16)(unsafe.Add(sl.Data, (i * eoffset)))
-					delta := int64(curr) - int64(prev)
-					appendVarintZigzag(b, delta)
-					prev = curr
+				bs = appendVarintZigzagb(bs, int64(prev))
+				for i := uintptr(1); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						curr := *(*int16)(unsafe.Add(sl.Data, (i * eoffset)))
+						delta := int64(curr) - int64(prev)
+						bs = putVarintZigzagb(bs, delta)
+						prev = curr
+					}
 				}
 			} else {
 				// Standard encoding
-				for i := uintptr(0); i < uintptr(sl.Len); i++ {
-					b.AppendInt16(*(*int16)(unsafe.Add(sl.Data, (i * eoffset))))
+				for i := uintptr(0); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						bs = putVarintZigzagb(bs, int64(*(*int16)(unsafe.Add(sl.Data, (i * eoffset)))))
+					}
 				}
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Int32:
@@ -160,28 +211,51 @@ func newSliceEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Bu
 			s.wire |= WireDeltaFlag
 		}
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			if sl.Len == 0 {
+				b.Bytes = bs
 				return
 			}
 
 			if s.wire&WireDeltaFlag != 0 {
 				// Delta encoding: first value + zigzag deltas
 				prev := *(*int32)(sl.Data)
-				b.AppendInt32(prev)
-				for i := uintptr(1); i < uintptr(sl.Len); i++ {
-					curr := *(*int32)(unsafe.Add(sl.Data, (i * eoffset)))
-					delta := int64(curr) - int64(prev)
-					appendVarintZigzag(b, delta)
-					prev = curr
+				bs = appendVarintZigzagb(bs, int64(prev))
+				for i := uintptr(1); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						curr := *(*int32)(unsafe.Add(sl.Data, (i * eoffset)))
+						delta := int64(curr) - int64(prev)
+						bs = putVarintZigzagb(bs, delta)
+						prev = curr
+					}
 				}
 			} else {
 				// Standard encoding
-				for i := uintptr(0); i < uintptr(sl.Len); i++ {
-					b.AppendInt32(*(*int32)(unsafe.Add(sl.Data, (i * eoffset))))
+				for i := uintptr(0); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						bs = putVarintZigzagb(bs, int64(*(*int32)(unsafe.Add(sl.Data, (i * eoffset)))))
+					}
 				}
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Int64:
@@ -190,28 +264,51 @@ func newSliceEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Bu
 			s.wire |= WireDeltaFlag
 		}
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			if sl.Len == 0 {
+				b.Bytes = bs
 				return
 			}
 
 			if s.wire&WireDeltaFlag != 0 {
 				// Delta encoding: first value + zigzag deltas
 				prev := *(*int64)(sl.Data)
-				b.AppendInt64(prev)
-				for i := uintptr(1); i < uintptr(sl.Len); i++ {
-					curr := *(*int64)(unsafe.Add(sl.Data, (i * eoffset)))
-					delta := curr - prev
-					appendVarint(b, uint64((delta>>63)^(delta<<1)))
-					prev = curr
+				bs = appendVarintb(bs, uint64(prev))
+				for i := uintptr(1); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						curr := *(*int64)(unsafe.Add(sl.Data, (i * eoffset)))
+						delta := curr - prev
+						bs = putVarintb(bs, uint64((delta>>63)^(delta<<1)))
+						prev = curr
+					}
 				}
 			} else {
 				// Standard encoding
-				for i := uintptr(0); i < uintptr(sl.Len); i++ {
-					b.AppendInt64(*(*int64)(unsafe.Add(sl.Data, (i * eoffset))))
+				for i := uintptr(0); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						bs = putVarintb(bs, uint64(*(*int64)(unsafe.Add(sl.Data, (i * eoffset)))))
+					}
 				}
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Uint:
@@ -220,35 +317,60 @@ func newSliceEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Bu
 			s.wire |= WireDeltaFlag
 		}
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			if sl.Len == 0 {
+				b.Bytes = bs
 				return
 			}
 
 			if s.wire&WireDeltaFlag != 0 {
 				// Delta encoding: first value + zigzag deltas
 				prev := *(*uint)(sl.Data)
-				b.AppendUint(prev)
-				for i := uintptr(1); i < uintptr(sl.Len); i++ {
-					curr := *(*uint)(unsafe.Add(sl.Data, (i * eoffset)))
-					delta := int64(curr) - int64(prev)
-					appendVarintZigzag(b, delta)
-					prev = curr
+				bs = appendVarintb(bs, uint64(prev))
+				for i := uintptr(1); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						curr := *(*uint)(unsafe.Add(sl.Data, (i * eoffset)))
+						delta := int64(curr) - int64(prev)
+						bs = putVarintZigzagb(bs, delta)
+						prev = curr
+					}
 				}
 			} else {
 				// Standard encoding
-				for i := uintptr(0); i < uintptr(sl.Len); i++ {
-					b.AppendUint(*(*uint)(unsafe.Add(sl.Data, (i * eoffset))))
+				for i := uintptr(0); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						bs = putVarintb(bs, uint64(*(*uint)(unsafe.Add(sl.Data, (i * eoffset)))))
+					}
 				}
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Uint8:
 		s.wire = WireBytes
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*[]byte)(p)
-			b.AppendBytes(sl)
+			bs = appendBytesb(bs, sl)
+			b.Bytes = bs
 		}
 
 	case reflect.Uint16:
@@ -257,28 +379,51 @@ func newSliceEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Bu
 			s.wire |= WireDeltaFlag
 		}
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			if sl.Len == 0 {
+				b.Bytes = bs
 				return
 			}
 
 			if s.wire&WireDeltaFlag != 0 {
 				// Delta encoding: first value + zigzag deltas
 				prev := *(*uint16)(sl.Data)
-				b.AppendUint16(prev)
-				for i := uintptr(1); i < uintptr(sl.Len); i++ {
-					curr := *(*uint16)(unsafe.Add(sl.Data, (i * eoffset)))
-					delta := int64(curr) - int64(prev)
-					appendVarintZigzag(b, delta)
-					prev = curr
+				bs = appendVarintb(bs, uint64(prev))
+				for i := uintptr(1); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						curr := *(*uint16)(unsafe.Add(sl.Data, (i * eoffset)))
+						delta := int64(curr) - int64(prev)
+						bs = putVarintZigzagb(bs, delta)
+						prev = curr
+					}
 				}
 			} else {
 				// Standard encoding
-				for i := uintptr(0); i < uintptr(sl.Len); i++ {
-					b.AppendUint16(*(*uint16)(unsafe.Add(sl.Data, (i * eoffset))))
+				for i := uintptr(0); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						bs = putVarintb(bs, uint64(*(*uint16)(unsafe.Add(sl.Data, (i * eoffset)))))
+					}
 				}
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Uint32:
@@ -287,28 +432,51 @@ func newSliceEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Bu
 			s.wire |= WireDeltaFlag
 		}
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			if sl.Len == 0 {
+				b.Bytes = bs
 				return
 			}
 
 			if s.wire&WireDeltaFlag != 0 {
 				// Delta encoding: first value + zigzag deltas
 				prev := *(*uint32)(sl.Data)
-				b.AppendUint32(prev)
-				for i := uintptr(1); i < uintptr(sl.Len); i++ {
-					curr := *(*uint32)(unsafe.Add(sl.Data, (i * eoffset)))
-					delta := int64(curr) - int64(prev)
-					appendVarintZigzag(b, delta)
-					prev = curr
+				bs = appendVarintb(bs, uint64(prev))
+				for i := uintptr(1); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						curr := *(*uint32)(unsafe.Add(sl.Data, (i * eoffset)))
+						delta := int64(curr) - int64(prev)
+						bs = putVarintZigzagb(bs, delta)
+						prev = curr
+					}
 				}
 			} else {
 				// Standard encoding
-				for i := uintptr(0); i < uintptr(sl.Len); i++ {
-					b.AppendUint32(*(*uint32)(unsafe.Add(sl.Data, (i * eoffset))))
+				for i := uintptr(0); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						bs = putVarintb(bs, uint64(*(*uint32)(unsafe.Add(sl.Data, (i * eoffset)))))
+					}
 				}
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Uint64:
@@ -317,58 +485,87 @@ func newSliceEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Bu
 			s.wire |= WireDeltaFlag
 		}
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			if sl.Len == 0 {
+				b.Bytes = bs
 				return
 			}
 
 			if s.wire&WireDeltaFlag != 0 {
 				// Delta encoding: first value + zigzag deltas
 				prev := *(*uint64)(sl.Data)
-				b.AppendUint64(prev)
-				for i := uintptr(1); i < uintptr(sl.Len); i++ {
-					curr := *(*uint64)(unsafe.Add(sl.Data, (i * eoffset)))
-					delta := int64(curr) - int64(prev)
-					appendVarintZigzag(b, delta)
-					prev = curr
+				bs = appendVarintb(bs, uint64(prev))
+				for i := uintptr(1); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						curr := *(*uint64)(unsafe.Add(sl.Data, (i * eoffset)))
+						delta := int64(curr) - int64(prev)
+						bs = putVarintZigzagb(bs, delta)
+						prev = curr
+					}
 				}
 			} else {
 				// Standard encoding
-				for i := uintptr(0); i < uintptr(sl.Len); i++ {
-					b.AppendUint64(*(*uint64)(unsafe.Add(sl.Data, (i * eoffset))))
+				for i := uintptr(0); i < uintptr(sl.Len); {
+					// reserve room for up to 256 varints at a time, so putVarintb can skip the check per byte
+					end := i + 256
+					if end > uintptr(sl.Len) {
+						end = uintptr(sl.Len)
+					}
+					if need := int(end-i) * 10; cap(bs)-len(bs) < need {
+						bs = reserveb(bs, need)
+					}
+					for ; i < end; i++ {
+						bs = putVarintb(bs, uint64(*(*uint64)(unsafe.Add(sl.Data, (i * eoffset)))))
+					}
 				}
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Float32:
 		s.wire = WireSliceFlag | WireFloat32
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			for i := uintptr(0); i < uintptr(sl.Len); i++ {
-				b.AppendFloat32(*(*float32)(unsafe.Add(sl.Data, (i * eoffset))))
+				bs = appendVarintWideb(bs, uint64(math.Float32bits(*(*float32)(unsafe.Add(sl.Data, (i * eoffset))))))
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Float64:
 		s.wire = WireSliceFlag | WireFloat64
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			for i := uintptr(0); i < uintptr(sl.Len); i++ {
-				b.AppendFloat64(*(*float64)(unsafe.Add(sl.Data, (i * eoffset))))
+				bs = appendVarintWideb(bs, math.Float64bits(*(*float64)(unsafe.Add(sl.Data, (i * eoffset)))))
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Bool:
 		s.wire = WireSliceFlag | WireBool
 		s.instruction = func(p unsafe.Pointer, b *Buffer) {
+			bs := b.Bytes
 			sl := *(*sliceHeader)(p)
-			b.AppendUint(uint(sl.Len))
+			bs = appendVarintb(bs, uint64(uint(sl.Len)))
 			for i := uintptr(0); i < uintptr(sl.Len); i++ {
-				b.AppendBool(*(*bool)(unsafe.Add(sl.Data, (i * eoffset))))
+				bs = appendBoolb(bs, *(*bool)(unsafe.Add(sl.Data, (i * eoffset))))
 			}
+			b.Bytes = bs
 		}
 
 	case reflect.Map:
@@ -401,11 +598,13 @@ func newSliceEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Bu
 		if tt.Elem() == timeType {
 			s.wire = WireSliceFlag | WireTime
 			s.instruction = func(p unsafe.Pointer, b *Buffer) {
+				bs := b.Bytes
 				sl := *(*sliceHeader)(p)
-				b.AppendUint(uint(sl.Len))
+				bs = appendVarintb(bs, uint64(uint(sl.Len)))
 				for i := uintptr(0); i < uintptr(sl.Len); i++ {
-					b.AppendTime(*(*time.Time)(unsafe.Add(sl.Data, (i * eoffset))))
+					bs = appendTimeb(bs, *(*time.Time)(unsafe.Add(sl.Data, (i * eoffset))))
 				}
+				b.Bytes = bs
 			}
 			break
 		}
