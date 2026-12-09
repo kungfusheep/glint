@@ -46,11 +46,12 @@ func newMapEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Buff
 				return
 			}
 
-			w.AppendUint(uint(len(m))) // length
+			bs := appendVarintb(w.Bytes, uint64(len(m))) // length
 			for k, v := range m {
-				w.AppendString(k)
-				w.AppendString(v)
+				bs = appendStringb(bs, k)
+				bs = appendStringb(bs, v)
 			}
+			w.Bytes = bs
 		}
 
 	case key.Kind() == reflect.String && value.Kind() == reflect.Int:
@@ -63,11 +64,12 @@ func newMapEncoderUsingTagWithSchemaAndOpts(t any, usingTagName string, sc *Buff
 				return
 			}
 
-			w.AppendUint(uint(len(m))) // length
+			bs := appendVarintb(w.Bytes, uint64(len(m))) // length
 			for k, v := range m {
-				w.AppendString(k)
-				w.AppendInt(v)
+				bs = appendStringb(bs, k)
+				bs = appendVarintZigzagb(bs, int64(v))
 			}
+			w.Bytes = bs
 		}
 
 	default:
